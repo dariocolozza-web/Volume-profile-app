@@ -40,6 +40,30 @@ st.set_page_config(page_title="Volume Profile Analyzer", layout="wide")
 # DOWNLOAD DATI (cache per non martellare Yahoo Finance)
 # ============================================================
 
+def fix_bad_bars(df):
+    """
+    Corregge le barre con Open/High/Low nulli o a zero, che Yahoo a volte restituisce
+    (tipicamente sui future). Un solo Low a 0 farebbe partire il profilo da zero e
+    renderebbe le righe molto piu' larghe del dovuto.
+    I valori non validi si ricostruiscono da quelli validi della stessa barra; le barre
+    senza un Close valido si scartano. Ritorna (df corretto, date delle barre corrette).
+    """
+    cols = ["Open", "High", "Low", "Close"]
+    df = df.copy()
+    px = df[cols].astype(float)
+    px = px.where(np.isfinite(px) & (px > 0))
+    keep = px["Close"].notna()
+    df, px = df[keep].copy(), px[keep]
+
+    bad = px[["High", "Low"]].isna().any(axis=1)
+    high, low = px.max(axis=1), px.min(axis=1)   # ignorano i valori non validi
+    df["Open"] = px["Open"].fillna(px["Close"])
+    df.loc[bad, "High"] = high[bad]
+    df.loc[bad, "Low"] = low[bad]
+    fixed = [pd.Timestamp(d).date() for d in df.loc[bad, "Date"]]
+    return df.reset_index(drop=True), fixed
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def download_data(ticker, years=2):
     end_date = datetime.today() + timedelta(days=1)
@@ -55,7 +79,7 @@ def download_data(ticker, years=2):
     )
 
     if df.empty:
-        return None
+        return None, []
 
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
@@ -64,13 +88,13 @@ def download_data(ticker, years=2):
     required_cols = ["Date", "Open", "High", "Low", "Close", "Volume"]
     missing = [c for c in required_cols if c not in df.columns]
     if missing:
-        return None
+        return None, []
 
     df = df[required_cols].copy()
-    df = df.dropna(subset=["High", "Low", "Close", "Volume"])
+    df = df.dropna(subset=["Close", "Volume"])
     df = df.sort_values("Date").reset_index(drop=True)
 
-    return df
+    return fix_bad_bars(df)
 
 
 # ============================================================
@@ -428,11 +452,17 @@ if analizza:
         years_needed = max(YEARS, int(np.ceil(lookback / 252)) + 1)
 
         with st.spinner(f"Scarico i dati per {ticker}..."):
-            df = download_data(ticker, years_needed)
+            df, fixed_bars = download_data(ticker, years_needed)
 
         if df is None or df.empty:
             st.error(f"Nessun dato trovato per il ticker '{ticker}'. Verifica che sia corretto su Yahoo Finance.")
         else:
+            if fixed_bars:
+                st.caption("⚠ Dati Yahoo incompleti (massimo o minimo mancante o a zero) in "
+                           f"{len(fixed_bars)} barre, ricostruiti dagli altri prezzi della stessa barra: "
+                           + ", ".join(d.strftime("%d/%m/%Y") for d in fixed_bars[-5:])
+                           + (" e precedenti" if len(fixed_bars) > 5 else "") + ".")
+
             effective_lookback = min(lookback, len(df))
             if effective_lookback < lookback:
                 st.warning(
